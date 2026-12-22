@@ -1,0 +1,1 @@
+Voice panned left or right should now start about as quickly as it does in the center.

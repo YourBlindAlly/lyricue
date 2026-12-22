@@ -23,7 +23,7 @@ import AVFoundation
 public class LyricuePannedAudioModule: Module {
   /// One utterance being spoken through the engine.
   private final class SpeechSession {
-    let synth = AVSpeechSynthesizer()
+    let synth: AVSpeechSynthesizer
     let promise: Promise
     let volume: Float
     var node: AVAudioPlayerNode?
@@ -32,7 +32,8 @@ public class LyricuePannedAudioModule: Module {
     var gotAudio = false
     var finished = false
 
-    init(promise: Promise, volume: Float) {
+    init(synth: AVSpeechSynthesizer, promise: Promise, volume: Float) {
+      self.synth = synth
       self.promise = promise
       self.volume = volume
     }
@@ -45,6 +46,14 @@ public class LyricuePannedAudioModule: Module {
   private var effects: [String: AVAudioPCMBuffer] = [:]
   private var pan: Float = 0
   private var current: SpeechSession?
+  /// Synthesizers are kept for the life of the module. A brand new one takes a
+  /// long time to hand back its first audio, which made every panned line late
+  /// when each line got its own. The spare takes over when a line is cut off
+  /// while still being rendered, so the next one doesn't wait behind it.
+  private var synth = AVSpeechSynthesizer()
+  private var spare = AVSpeechSynthesizer()
+  private var lastSession: SpeechSession?
+  private var warmedUp = false
   private var observers: [NSObjectProtocol] = []
 
   public func definition() -> ModuleDefinition {
@@ -71,6 +80,7 @@ public class LyricuePannedAudioModule: Module {
           // Bring the engine up now so the first line spoken or beep played
           // doesn't pay the engine's start-up delay.
           try? self.ensureEngineRunning()
+          self.warmUp()
           self.effectNode?.pan = self.pan
           self.current?.node?.pan = self.pan
         } else {
@@ -194,6 +204,19 @@ public class LyricuePannedAudioModule: Module {
 
   // MARK: - Speech
 
+  /// Renders a throwaway syllable on each synthesizer (nothing is played), so
+  /// the first real line doesn't pay the start-up cost.
+  private func warmUp() {
+    guard !warmedUp else { return }
+    warmedUp = true
+    let synths = [synth, spare]
+    DispatchQueue.main.async {
+      for synth in synths {
+        synth.write(AVSpeechUtterance(string: "a")) { _ in }
+      }
+    }
+  }
+
   private func startSpeech(text: String, voice: String?, rate: Double, pitch: Double, volume: Double, promise: Promise) {
     if let previous = current {
       previous.synth.stopSpeaking(at: .immediate)
@@ -219,8 +242,12 @@ public class LyricuePannedAudioModule: Module {
       return
     }
 
-    let session = SpeechSession(promise: promise, volume: Float(min(max(volume, 0.0), 1.0)))
+    if let last = lastSession, !last.synthFinished {
+      swap(&synth, &spare)
+    }
+    let session = SpeechSession(synth: synth, promise: promise, volume: Float(min(max(volume, 0.0), 1.0)))
     current = session
+    lastSession = session
 
     // write() hands back raw audio buffers instead of playing them. Started
     // from the main queue since that's where AVSpeechSynthesizer is normally
@@ -240,6 +267,10 @@ public class LyricuePannedAudioModule: Module {
   }
 
   private func handle(buffer: AVAudioBuffer, session: SpeechSession) {
+    // Noted even for a line that was cut off: it says this synthesizer is free.
+    if let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength == 0 {
+      session.synthFinished = true
+    }
     if session.finished || session !== current { return }
     guard let pcm = buffer as? AVAudioPCMBuffer else {
       fail(session, "Unexpected audio buffer type")
@@ -247,7 +278,6 @@ public class LyricuePannedAudioModule: Module {
     }
     if pcm.frameLength == 0 {
       // The synthesizer's end-of-speech marker.
-      session.synthFinished = true
       completeIfDone(session)
       return
     }
